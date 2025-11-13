@@ -1,0 +1,850 @@
+# app.py
+# Partner Readiness – Single‑page MVP with sidebar anchors + dashboard
+# - One page only: Upload → Readiness (69%) → Grow Path (step‑gated with lessons)
+# - Sidebar is markdown links to in‑page anchors (no multi‑page Streamlit)
+# - Optional polish: sticky progress header, session persistence, report download
+# - Dashboard shows baseline gaps (at first readiness) vs current gaps
+
+import os, json
+from datetime import datetime
+import streamlit as st
+
+from components import (
+    ensure_state, render_ae_lens_switch, render_scoring_info, render_start_journey,
+    render_gap_micro_lessons, render_evidence_helper, render_ae_export,
+    render_integrations_and_export, render_cohort_benchmarking, render_prove_it,
+    log_partner_assessment,
+)
+ensure_state()
+
+STATE_PATH = "/tmp/prtnriq_state.json"
+UPLOAD_DIR = "/tmp/prtnriq_uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# ---------- Page config ----------
+st.set_page_config(
+    page_title="prtnrIQ | Partner Readiness",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+# ---------- Minimal styles ----------
+st.markdown(
+    """
+    <style>
+      #MainMenu, footer, header {visibility: hidden;}
+      .metric-pill {padding:8px 12px;border-radius:999px;font-weight:600;display:inline-block}
+      .pill-incubation {background:#fff4ce;border:1px solid #f1d592;color:#8a6d1a}
+      .pill-passed {background:#ecfdf3;border:1px solid #a6f4c5;color:#027a48}
+      .pill-pending {background:#eef2ff;border:1px solid #c7d2fe;color:#3730a3}
+      .score {font-size:48px; line-height:1.1; font-weight:700;}
+      .subtle {color:#667085}
+      .section {padding:12px 0 0 0;}
+      .divider {border-top:1px solid #e5e7eb; margin:16px 0;}
+      .file-list {font-size:14px;}
+      .module-card {border:1px solid #e5e7eb; border-radius:12px; padding:16px; margin-bottom:12px;}
+      .module-title {font-weight:600; font-size:16px;}
+      .module-desc {color:#667085; font-size:14px;}
+      .muted {color:#98a2b3; font-size:13px;}
+      .ok {color:#027a48}
+      .warn {color:#8a6d1a}
+      .fail {color:#b42318}
+      .sticky {position: sticky; top: 0; background: white; padding: 8px 0 8px 0; z-index: 2; border-bottom: 1px solid #f2f4f7;}
+      .metrics-grid {display:flex; gap:10px; flex-wrap:wrap}
+      .small {font-size:12px; color:#667085}
+      .kbd {font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background:#f3f4f6; padding:2px 6px; border-radius:6px;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ---------- Helpers: persistence ----------
+DEFAULT_STATUS = {
+    "use_cases": "pending",
+    "accelerator": "pending",
+    "sales_play": "pending",
+    "collateral": "pending",
+    "enablement": "pending",
+}
+REQUIRED_CHECKS = {
+    "use_cases": 4,
+    "accelerator": 5,
+    "sales_play": 4,
+    "collateral": 2,
+    "enablement": 3,
+}
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        try:
+            with open(STATE_PATH, "r") as f:
+                data = json.load(f)
+            return data
+        except Exception:
+            return {}
+    return {}
+
+
+def save_state():
+    data = {
+        "module_status": st.session_state.get("module_status", DEFAULT_STATUS),
+        "ran_assessment": st.session_state.get("ran_assessment", False),
+        "baseline": st.session_state.get("baseline", {}),
+        "validation_results": st.session_state.get("validation_results", {}),
+        "timestamps": st.session_state.get("timestamps", {}),
+    }
+    with open(STATE_PATH, "w") as f:
+        json.dump(data, f)
+
+
+# ---------- Session state ----------
+if "ran_assessment" not in st.session_state:
+    persisted = load_state()
+    st.session_state.ran_assessment = persisted.get("ran_assessment", False)
+    st.session_state.module_status = persisted.get("module_status", DEFAULT_STATUS.copy())
+    st.session_state.baseline = persisted.get("baseline", {})
+    st.session_state.validation_results = persisted.get("validation_results", {})  # {module: {total:int, failed:int}}
+    st.session_state.timestamps = persisted.get("timestamps", {})  # {module: iso}
+    st.session_state.uploads = {"global": [], "use_cases": [], "accelerator": [], "sales_play": [], "collateral": [], "enablement": []}
+    st.session_state.opened = None
+
+# ---------- Sidebar: in-page nav ----------
+st.sidebar.markdown(
+    """
+    ### Navigation
+    - [Overview](#overview)
+    - [Upload Assets](#uploads)
+    - [Readiness](#readiness)
+    - **Grow Path**
+      - [Use Case](#use-case)
+      - [Accelerator](#accelerator)
+      - [Sales Play](#sales-play)
+      - [Collateral](#collateral)
+      - [Enablement](#enablement)
+    - [Dashboard](#dashboard)
+    - [Progress](#progress)
+    """,
+    unsafe_allow_html=True,
+)
+
+# ---------- Anchors + Header ----------
+st.markdown("<a name='overview'></a>", unsafe_allow_html=True)
+st.markdown(
+    """
+# Partner Readiness
+<div class='subtle'>Upload GTM assets, run readiness, and progress through the Grow Path with validation.</div>
+<div class='divider'></div>
+""",
+    unsafe_allow_html=True,
+)
+
+# ---------- Upload Assets ----------
+st.markdown("<a name='uploads'></a>", unsafe_allow_html=True)
+st.subheader("Upload assets")
+all_files = st.file_uploader(
+    "PDFs, decks, one‑pagers, screenshots (optional)",
+    type=["pdf","pptx","docx","png","jpg","jpeg","txt","md","csv"],
+    accept_multiple_files=True,
+    key="uploader_global",
+)
+
+if all_files:
+    with st.expander("Uploaded files"):
+        st.session_state.uploads["global"] = []
+        for f in all_files:
+            path = os.path.join(UPLOAD_DIR, f.name)
+            with open(path, "wb") as out:
+                out.write(f.read())
+            st.session_state.uploads["global"].append(path)
+            st.write("• ", f.name)
+
+# ---------- Readiness ----------
+st.markdown("<a name='readiness'></a>", unsafe_allow_html=True)
+st.subheader("Readiness")
+col_run, col_actions = st.columns([1,5])
+with col_run:
+    if st.button("Run Readiness Check", key="btn_ready"):
+        st.session_state.ran_assessment = True
+        if not st.session_state.baseline:
+            # Establish baseline gaps at first run
+            st.session_state.baseline = {
+                "time": datetime.utcnow().isoformat(),
+                "score": 69,
+                "gaps": REQUIRED_CHECKS.copy(),  # assume nothing completed
+            }
+            save_state()
+with col_actions:
+    if st.button("↻ Rerun app", key="btn_rerun"):
+        st.session_state.clear()
+        st.rerun()
+
+if st.session_state.ran_assessment:
+    score = 69
+    st.markdown(
+        """
+        <div class='section'>
+          <span class='metric-pill pill-incubation'>Incubation Required</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"<div class='score'>{score}% Readiness</div>", unsafe_allow_html=True)
+    st.progress(score/100)
+
+    st.markdown(
+        """
+**What this means**  
+You have the raw material, but core GTM elements need tightening before AEs can confidently pull you into deals.
+
+**Immediate next steps**  
+1) Define 1–2 repeatable **use cases** tied to revenue outcomes.  
+2) Build the **Accelerator basics** (scope, timeline, outcomes, pricing ranges).  
+3) Package an AE‑facing **Sales Play** with triggers, proof points, and talk tracks.  
+        """
+    )
+    st.markdown("[Start Journey →](#grow-path)")
+    st.markdown("<div class='divider'></div>", unsafe_allow_html=True)
+
+    # ---------- Sticky progress header ----------
+    st.markdown("""
+    <div class='sticky'>
+      <div class='metrics-grid small'>
+        <div>Use Case: <span class='metric-pill {uc}'>{uc_label}</span></div>
+        <div>Accelerator: <span class='metric-pill {ac}'>{ac_label}</span></div>
+        <div>Sales Play: <span class='metric-pill {sp}'>{sp_label}</span></div>
+        <div>Collateral: <span class='metric-pill {co}'>{co_label}</span></div>
+        <div>Enablement: <span class='metric-pill {en}'>{en_label}</span></div>
+      </div>
+    </div>
+    """.format(
+        uc=("pill-passed" if st.session_state.module_status.get("use_cases")=="passed" else "pill-pending"),
+        uc_label=("Passed" if st.session_state.module_status.get("use_cases")=="passed" else "Pending"),
+        ac=("pill-passed" if st.session_state.module_status.get("accelerator")=="passed" else "pill-pending"),
+        ac_label=("Passed" if st.session_state.module_status.get("accelerator")=="passed" else "Pending"),
+        sp=("pill-passed" if st.session_state.module_status.get("sales_play")=="passed" else "pill-pending"),
+        sp_label=("Passed" if st.session_state.module_status.get("sales_play")=="passed" else "Pending"),
+        co=("pill-passed" if st.session_state.module_status.get("collateral")=="passed" else "pill-pending"),
+        co_label=("Passed" if st.session_state.module_status.get("collateral")=="passed" else "Pending"),
+        en=("pill-passed" if st.session_state.module_status.get("enablement")=="passed" else "pill-pending"),
+        en_label=("Passed" if st.session_state.module_status.get("enablement")=="passed" else "Pending"),
+    ), unsafe_allow_html=True)
+
+    # ---------- Grow Path with step gating ----------
+    st.markdown("<a name='grow-path'></a>", unsafe_allow_html=True)
+    st.markdown("## Grow Path")
+    st.caption("Complete each module. Validation will mark it ‘Passed’ and unlock the next.")
+
+    def status_pill(key: str):
+        status = st.session_state.module_status.get(key, "pending")
+        label = "Passed" if status == "passed" else "Pending"
+        klass = "pill-passed" if status == "passed" else "pill-pending"
+        st.markdown(f"<span class='metric-pill {klass}'>{label}</span>", unsafe_allow_html=True)
+
+    def gate_disabled(prev_key: str | None):
+        if prev_key is None:
+            return False
+        return st.session_state.module_status.get(prev_key) != "passed"
+
+    # --- Validators (lightweight heuristics for MVP) ---
+    def validate_use_cases(title:str, problem:str, solution:str, outcome:str):
+        checks = []
+        checks.append((len(title.strip())>=8, "Title provided (≥8 chars)"))
+        checks.append((len(problem.split())>=12, "Problem clearly described (≥12 words)"))
+        checks.append((len(solution.split())>=12, "Solution described (≥12 words)"))
+        checks.append((any(t in outcome.lower() for t in ["%","roi","revenue","cost","days","hours","lift","conversion","throughput","margin","payback"]),
+                      "Outcome has a measurable metric (e.g., % / ROI / time / revenue)"))
+        passed = all(c for c,_ in checks)
+        return passed, checks
+
+    def validate_accelerator(timeline_weeks:int, has_scope:bool, has_roles:bool, has_deliverables:bool, has_pricing:bool):
+        checks = []
+        checks.append((6 <= timeline_weeks <= 12, "Timeline between 6–12 weeks"))
+        checks.append((has_scope, "Scope defined"))
+        checks.append((has_roles, "Roles & responsibilities defined"))
+        checks.append((has_deliverables, "Deliverables enumerated"))
+        checks.append((has_pricing, "Pricing ranges included"))
+        return all(c for c,_ in checks), checks
+
+    def validate_sales_play(triggers:list[str], discovery:list[str], proof_points:int, objections:int):
+        checks = []
+        checks.append((len([t for t in triggers if t.strip()])>=3, "At least 3 clear triggers"))
+        checks.append((len([q for q in discovery if q.strip()])>=5, "At least 5 discovery questions"))
+        checks.append((proof_points>=3, "≥3 proof points"))
+        checks.append((objections>=3, "≥3 objection counters"))
+        return all(c for c,_ in checks), checks
+
+    def validate_collateral(has_onepager:bool, has_deck:bool):
+        checks = []
+        checks.append((has_onepager, "One‑pager ready (PDF or DOCX)"))
+        checks.append((has_deck, "3‑slide AE deck ready (PPTX or PDF)"))
+        return all(c for c,_ in checks), checks
+
+    def validate_enablement(alignment:bool, handoffs:bool, qualification:bool):
+        checks = []
+        checks.append((alignment, "Team alignment session completed"))
+        checks.append((handoffs, "Handoff map finalized"))
+        checks.append((qualification, "Qualification checklist adopted"))
+        return all(c for c,_ in checks), checks
+
+    def render_checks(module_key, checks, passed):
+        failed = 0
+        for ok, text in checks:
+            cls = "ok" if ok else "fail"
+            if not ok: failed += 1
+            st.markdown(f"- <span class='{cls}'>{'✓' if ok else '—'}</span> {text}", unsafe_allow_html=True)
+        st.session_state.validation_results[module_key] = {"total": len(checks), "failed": failed}
+        save_state()
+
+    # --- Module 1: Use Case Definition ---
+st.markdown("<a name='use-case'></a>", unsafe_allow_html=True)
+st.markdown("<div class='module-card'>", unsafe_allow_html=True)
+top = st.columns([5,2])
+with top[0]:
+    st.markdown("<div class='module-title'>Use Case Definition</div>", unsafe_allow_html=True)
+    st.markdown("<div class='module-desc'>Select 1–2 problem-solution-outcome stories with measurable impact.</div>", unsafe_allow_html=True)
+with top[1]:
+    status_pill("use_cases")
+
+open_uc = st.button("Open module", key="open_use_cases")
+if open_uc:
+    st.session_state.opened = "use_cases"
+
+if st.session_state.opened == "use_cases":
+    st.markdown("### Lesson: What makes a strong use case")
+    st.markdown("- Repeatable across accounts/verticals  ")
+    st.markdown("- Business-oriented (not just tech)  ")
+    st.markdown("- Outcome-driven with measurable impact  ")
+    st.markdown("- Partner/AEs can instantly recognize relevance  ")
+    st.markdown("- Scalable into a packaged play or accelerator  ")
+
+    # >>> ADD: AE Lens (shows the AE talk-track if toggle is on)
+    if st.session_state.get("ae_lens"):
+        st.caption("AE line: “When denial rates spike 2–3 pts, this play recovers $XM in ~90 days.”")
+
+    # existing template download
+    uc_template = """
+Use Case Title:
+Market Context:
+Personas & Hooks:
+Problem (today):
+Solution (what we deliver):
+Outcome (measurable):
+Triggers:
+Discovery Questions:
+Proof Points:
+Phased Approach (optional):
+Enablement Assets:
+"""
+    st.download_button("Download Use Case Template", uc_template, file_name="use_case_template.txt", key="dl_uc_template")
+
+    # >>> ADD: light spec hint (mirrors evidence helper spec)
+    st.caption("Spec: 1 page; problem → solution → measurable outcome. Upload accepts PDF/DOCX/TXT/MD.")
+
+    # existing inputs
+    title = st.text_input("Use case title", key="uc_title")
+    problem = st.text_area("Problem (what goes wrong today)", key="uc_problem")
+    solution = st.text_area("Solution (what we deliver)", key="uc_solution")
+    outcome = st.text_area("Outcome (measurable impact, e.g., % lift, hours saved, revenue)", key="uc_outcome")
+
+    # existing uploader
+    uc_files = st.file_uploader(
+        "Upload a drafted use case (optional)",
+        type=["pdf","docx","txt","md"],
+        accept_multiple_files=True,
+        key="uc_files"
+    )
+    if uc_files:
+        st.session_state.uploads["use_cases"] = []
+        for f in uc_files:
+            path = os.path.join(UPLOAD_DIR, f"UC_{f.name}")
+            with open(path, "wb") as out:
+                out.write(f.read())
+            st.session_state.uploads["use_cases"].append(path)
+
+    if st.button("Validate use case", key="validate_usecase"):
+        passed, checks = validate_use_cases(title, problem, solution, outcome)
+        render_checks("use_cases", checks, passed)
+        if passed:
+            st.session_state.module_status["use_cases"] = "passed"
+            st.session_state.timestamps["use_cases"] = datetime.utcnow().isoformat()
+            save_state()
+
+            # >>> ADD: mark artifact as validated (for gap recompute + cohort logs)
+            st.session_state.setdefault("validated_artifacts", set()).add("usecase")
+
+            # >>> ADD: optionally advance to next module for momentum
+            st.session_state["opened"] = "accelerator"
+
+            # >>> ADD: cohort log entry for buyer benchmarking
+            try:
+                # current_score/failed_gaps already computed earlier on the page
+                from components import log_partner_assessment
+                log_partner_assessment(current_score, failed_gaps)
+            except Exception:
+                # soft-fail if not imported yet
+                pass
+
+            st.success("Use Case Definition passed. Next module unlocked.")
+        else:
+            st.warning("Complete the missing elements to proceed.")
+st.markdown("</div>", unsafe_allow_html=True)
+
+
+# --- Module 2: Accelerator Basics ---
+st.markdown("<a name='accelerator'></a>", unsafe_allow_html=True)
+st.markdown("<div class='module-card'>", unsafe_allow_html=True)
+top = st.columns([5,2])
+with top[0]:
+    st.markdown("<div class='module-title'>Accelerator Basics</div>", unsafe_allow_html=True)
+    st.markdown("<div class='module-desc'>Define scope, roles, 6–12 week timeline, deliverables, and pricing ranges.</div>", unsafe_allow_html=True)
+with top[1]:
+    status_pill("accelerator")
+
+disabled = gate_disabled("use_cases")
+open_acc = st.button("Open module", disabled=disabled, key="open_accelerator")
+if open_acc:
+    st.session_state.opened = "accelerator"
+
+if st.session_state.opened == "accelerator":
+    st.markdown("### Lesson: Accelerator basics")
+    st.markdown("- Clear scope and roles  ")
+    st.markdown("- 6–12 week implementation timeline  ")
+    st.markdown("- Defined deliverables  ")
+    st.markdown("- Pricing ranges  ")
+
+    # >>> ADD: AE Lens hook
+    if st.session_state.get("ae_lens"):
+        st.caption("AE line: “8-week fixed scope to cut claim review time by 40%.”")
+
+    # existing template download
+    acc_template = """
+Accelerator Name:
+Industry/Segment:
+Primary Use Case:
+Solution Description (1 sentence):
+Core Deliverables:
+Timeline (6–12 weeks):
+Estimated Cost / Range:
+Dependencies/Assumptions:
+Who It's For (ICP):
+"""
+    st.download_button("Download Accelerator Template", acc_template,
+                       file_name="accelerator_template.txt", key="dl_acc_template")
+
+    # >>> ADD: light spec hint
+    st.caption("Spec: 2 pages PDF; scope, roles, timeline, deliverables, price band.")
+
+    # existing inputs
+    timeline = st.number_input("Timeline (weeks)", min_value=1, max_value=52,
+                               value=8, key="acc_timeline")
+    c1,c2,c3,c4 = st.columns(4)
+    with c1: has_scope = st.checkbox("Scope", key="acc_scope")
+    with c2: has_roles = st.checkbox("Roles", key="acc_roles")
+    with c3: has_deliverables = st.checkbox("Deliverables", key="acc_delivs")
+    with c4: has_pricing = st.checkbox("Pricing ranges", key="acc_pricing")
+
+    acc_files = st.file_uploader("Upload accelerator outline (optional)",
+                                 type=["pdf","docx","pptx"],
+                                 accept_multiple_files=True, key="acc_files")
+    if acc_files:
+        st.session_state.uploads["accelerator"] = []
+        for f in acc_files:
+            path = os.path.join(UPLOAD_DIR, f"ACC_{f.name}")
+            with open(path, "wb") as out:
+                out.write(f.read())
+            st.session_state.uploads["accelerator"].append(path)
+
+    if st.button("Validate accelerator", key="validate_accelerator"):
+        passed, checks = validate_accelerator(
+            timeline, has_scope, has_roles, has_deliverables, has_pricing
+        )
+        render_checks("accelerator", checks, passed)
+        if passed:
+            st.session_state.module_status["accelerator"] = "passed"
+            st.session_state.timestamps["accelerator"] = datetime.utcnow().isoformat()
+            save_state()
+
+            # >>> ADD: mark artifact validated
+            st.session_state.setdefault("validated_artifacts", set()).add("accelerator")
+
+            # >>> ADD: optionally advance to next module
+            st.session_state["opened"] = "sales_play"
+
+            # >>> ADD: cohort log entry
+            try:
+                from components import log_partner_assessment
+                log_partner_assessment(current_score, failed_gaps)
+            except Exception:
+                pass
+
+            st.success("Accelerator Basics passed. Next module unlocked.")
+        else:
+            st.warning("Complete the missing elements to proceed.")
+st.markdown("</div>", unsafe_allow_html=True)
+
+# --- Module 3: Sales Play Builder ---
+st.markdown("<a name='sales-play'></a>", unsafe_allow_html=True)
+st.markdown("<div class='module-card'>", unsafe_allow_html=True)
+top = st.columns([5,2])
+with top[0]:
+    st.markdown("<div class='module-title'>Sales Play Builder</div>", unsafe_allow_html=True)
+    st.markdown("<div class='module-desc'>Triggers, discovery questions, proof points, and objection counters.</div>", unsafe_allow_html=True)
+with top[1]:
+    status_pill("sales_play")
+
+disabled = gate_disabled("accelerator")
+open_sp = st.button("Open module", disabled=disabled, key="open_sales_play")
+if open_sp:
+    st.session_state.opened = "sales_play"
+
+if st.session_state.opened == "sales_play":
+    st.markdown("### Lesson: Sales play essentials")
+    st.markdown("- Name the play and target segment  ")
+    st.markdown("- Define 3+ triggers and 5+ discovery questions  ")
+    st.markdown("- Include ≥3 proof points and ≥3 objection counters  ")
+    st.markdown("- Align proposal theme to outcomes, not features  ")
+
+    # >>> ADD: AE Lens hook
+    if st.session_state.get("ae_lens"):
+        st.caption("AE line: “When payout delays hurt CSAT, run this 90-day recovery motion.”")
+
+    # existing template download
+    sp_template = """
+Play Name:
+Industry/Segment:
+Target Buyers:
+Primary Business Use Case:
+Triggers (≥3):
+Discovery Questions (≥5):
+Proof Points (≥3):
+Objection Counters (≥3):
+Proposal Theme:
+Enablement Assets:
+"""
+    st.download_button("Download Sales Play Template", sp_template,
+                       file_name="sales_play_template.txt", key="dl_sp_template")
+
+    # >>> ADD: light spec hint
+    st.caption("Spec: 1–2 pages PDF; triggers, ≥5 discovery Qs, ≥3 proof points, ≥3 counters, next step.")
+
+    # existing inputs
+    trg = st.text_area("List triggers (one per line)", key="sp_triggers")
+    dqs = st.text_area("Discovery questions (one per line)", key="sp_discovery")
+    col_pp, col_obj = st.columns(2)
+    with col_pp:
+        proof_points = st.number_input("Proof points (#)", min_value=0, value=0, key="sp_proofs")
+    with col_obj:
+        objections = st.number_input("Objection counters (#)", min_value=0, value=0, key="sp_objs")
+
+    sp_files = st.file_uploader("Upload sales play (optional)",
+                                type=["pdf","docx","pptx"],
+                                accept_multiple_files=True, key="sp_files")
+    if sp_files:
+        st.session_state.uploads["sales_play"] = []
+        for f in sp_files:
+            path = os.path.join(UPLOAD_DIR, f"SP_{f.name}")
+            with open(path, "wb") as out:
+                out.write(f.read())
+            st.session_state.uploads["sales_play"].append(path)
+
+    if st.button("Validate sales play", key="validate_sales_play"):
+        triggers = [t.strip() for t in trg.splitlines() if t.strip()]
+        discovery = [q.strip() for q in dqs.splitlines() if q.strip()]
+        passed, checks = validate_sales_play(triggers, discovery, int(proof_points), int(objections))
+        render_checks("sales_play", checks, passed)
+        if passed:
+            st.session_state.module_status["sales_play"] = "passed"
+            st.session_state.timestamps["sales_play"] = datetime.utcnow().isoformat()
+            save_state()
+
+            # >>> ADD: mark artifact validated
+            st.session_state.setdefault("validated_artifacts", set()).add("salesplay")
+
+            # >>> ADD: optionally advance to next module
+            st.session_state["opened"] = "collateral"
+
+            # >>> ADD: cohort log entry
+            try:
+                from components import log_partner_assessment
+                log_partner_assessment(current_score, failed_gaps)
+            except Exception:
+                pass
+
+            st.success("Sales Play passed. Next module unlocked.")
+        else:
+            st.warning("Complete the missing elements to proceed.")
+st.markdown("</div>", unsafe_allow_html=True)
+
+# --- Module 4: AE-Facing Collateral ---
+st.markdown("<a name='collateral'></a>", unsafe_allow_html=True)
+st.markdown("<div class='module-card'>", unsafe_allow_html=True)
+top = st.columns([5,2])
+with top[0]:
+    st.markdown("<div class='module-title'>AE-Facing Collateral</div>", unsafe_allow_html=True)
+    st.markdown("<div class='module-desc'>One-pager + 3-slide deck formatted for forwardability.</div>", unsafe_allow_html=True)
+with top[1]:
+    status_pill("collateral")
+
+disabled = gate_disabled("sales_play")
+open_col = st.button("Open module", disabled=disabled, key="open_collateral")
+if open_col:
+    st.session_state.opened = "collateral"
+
+if st.session_state.opened == "collateral":
+    st.markdown("### Lesson: Forwardable collateral")
+    st.markdown("- 1-pager: who/when/why, outcomes, proof  ")
+    st.markdown("- 3-slide deck: POV, motion, proof  ")
+    st.markdown("- Designed for quick AE forward (no fluff)  ")
+
+    # >>> ADD: AE Lens hook
+    if st.session_state.get("ae_lens"):
+        st.caption("AE line: “Forward this to your payer ops lead—includes before/after metrics.”")
+
+    # >>> ADD: light spec hint
+    st.caption("Spec: Upload BOTH — 1-pager (PDF/DOCX) and 3-slide deck (PPTX/PDF).")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        onepager = st.file_uploader("Upload one-pager (PDF/DOCX)", type=["pdf","docx"],
+                                    accept_multiple_files=False, key="col_onepager")
+    with col2:
+        deck = st.file_uploader("Upload 3-slide deck (PPTX/PDF)", type=["pptx","pdf"],
+                                accept_multiple_files=False, key="col_deck")
+
+    if st.button("Validate collateral", key="validate_collateral"):
+        has_onepager = onepager is not None
+        has_deck = deck is not None
+
+        # Ensure list exists
+        st.session_state.uploads.setdefault("collateral", [])
+
+        if onepager:
+            path = os.path.join(UPLOAD_DIR, f"COL_OP_{onepager.name}")
+            with open(path, "wb") as out:
+                out.write(onepager.read())
+            st.session_state.uploads["collateral"].append(path)
+
+        if deck:
+            path = os.path.join(UPLOAD_DIR, f"COL_DECK_{deck.name}")
+            with open(path, "wb") as out:
+                out.write(deck.read())
+            st.session_state.uploads["collateral"].append(path)
+
+        passed, checks = validate_collateral(has_onepager, has_deck)
+        render_checks("collateral", checks, passed)
+
+        if passed:
+            st.session_state.module_status["collateral"] = "passed"
+            st.session_state.timestamps["collateral"] = datetime.utcnow().isoformat()
+            save_state()
+
+            # >>> ADD: mark artifact validated
+            st.session_state.setdefault("validated_artifacts", set()).add("collateral")
+
+            # >>> ADD: optionally advance to next module
+            st.session_state["opened"] = "enablement"
+
+            # >>> ADD: cohort log entry
+            try:
+                from components import log_partner_assessment
+                log_partner_assessment(current_score, failed_gaps)
+            except Exception:
+                pass
+
+            st.success("Collateral passed. Next module unlocked.")
+        else:
+            st.warning("Complete the missing elements to proceed.")
+st.markdown("</div>", unsafe_allow_html=True)
+
+# --- Module 5: Internal Enablement ---
+st.markdown("<a name='enablement'></a>", unsafe_allow_html=True)
+st.markdown("<div class='module-card'>", unsafe_allow_html=True)
+top = st.columns([5,2])
+with top[0]:
+    st.markdown("<div class='module-title'>Internal Enablement</div>", unsafe_allow_html=True)
+    st.markdown("<div class='module-desc'>Align delivery, sales, and partner teams on messages, handoffs, and qualification.</div>", unsafe_allow_html=True)
+with top[1]:
+    status_pill("enablement")
+
+disabled = gate_disabled("collateral")
+open_en = st.button("Open module", disabled=disabled, key="open_enablement")
+if open_en:
+    st.session_state.opened = "enablement"
+
+if st.session_state.opened == "enablement":
+    st.markdown("### Lesson: Make it repeatable")
+    st.markdown("- Team alignment session (sales, delivery, alliances)  ")
+    st.markdown("- Handoff map: AE → SI intake within 24h  ")
+    st.markdown("- Qualification checklist adopted across teams  ")
+
+    # >>> ADD: AE Lens hook (only shows when AE Lens toggle is on)
+    if st.session_state.get("ae_lens"):
+        st.caption("AE line: “Standard intake ensures clean AE→SI handoff in 24 hours.”")
+
+    # >>> ADD: spec hint
+    st.caption("Spec: Upload BOTH — Handoff map (PDF) and Qualification checklist (CSV/PDF). Notes are optional.")
+
+    c1, c2, c3 = st.columns(3)
+    with c1: alignment    = st.checkbox("Team alignment session done", key="en_align")
+    with c2: handoffs     = st.checkbox("Handoff map finalized", key="en_handoffs")
+    with c3: qualification = st.checkbox("Qualification checklist adopted", key="en_qual")
+
+    # Ensure list exists for uploads
+    st.session_state.uploads.setdefault("enablement", [])
+
+    # Optional notes upload (kept from your version)
+    en_files = st.file_uploader(
+        "Attach enablement notes (optional)",
+        type=["pdf","docx","txt"], accept_multiple_files=True, key="en_files"
+    )
+    if en_files:
+        for f in en_files:
+            path = os.path.join(UPLOAD_DIR, f"EN_{f.name}")
+            with open(path, "wb") as out:
+                out.write(f.read())
+            st.session_state.uploads["enablement"].append(path)
+
+    # >>> OPTIONAL: explicit evidence uploaders (uncomment if you want hard gating by files)
+    # colA, colB = st.columns(2)
+    # with colA:
+    #     handoff_map = st.file_uploader("Upload Handoff Map (PDF)", type=["pdf"], key="en_handoff_map")
+    # with colB:
+    #     qual_checklist = st.file_uploader("Upload Qualification Checklist (CSV/PDF)", type=["csv","pdf"], key="en_qual_list")
+
+    if st.button("Validate enablement", key="validate_enablement"):
+        # If you enable the explicit uploaders above, fold them into validation:
+        # has_handoff = handoff_map is not None if 'handoff_map' in locals() else handoffs
+        # has_qual    = qual_checklist is not None if 'qual_checklist' in locals() else qualification
+        has_handoff = handoffs
+        has_qual    = qualification
+
+        passed, checks = validate_enablement(alignment, has_handoff, has_qual)
+        render_checks("enablement", checks, passed)
+
+        if passed:
+            st.session_state.module_status["enablement"] = "passed"
+            st.session_state.timestamps["enablement"] = datetime.utcnow().isoformat()
+            save_state()
+
+            # >>> ADD: mark artifact validated for gap recompute & buyer benchmarking
+            st.session_state.setdefault("validated_artifacts", set()).add("enablement")
+
+            # >>> ADD: cohort log entry
+            try:
+                from components import log_partner_assessment
+                log_partner_assessment(current_score, failed_gaps)
+            except Exception:
+                pass
+
+            # >>> OPTIONAL: collapse module & return to results
+            st.session_state["opened"] = None
+
+            st.success("All modules passed. You are ready for co-sell packaging.")
+        else:
+            st.warning("Complete the missing elements to finish.")
+st.markdown("</div>", unsafe_allow_html=True)
+
+    # ---------- Dashboard: Baseline vs Now ----------
+st.markdown("<a name='dashboard'></a>", unsafe_allow_html=True)
+st.markdown("## Dashboard")
+base = st.session_state.get("baseline", {})
+valres = st.session_state.get("validation_results", {})
+
+def current_failed_for(module):
+    if st.session_state.module_status.get(module) == "passed":
+            return 0
+    # if validated, use last failed count; else assume full set outstanding
+    if module in valres:
+        return valres[module].get("failed", REQUIRED_CHECKS[module])
+    return REQUIRED_CHECKS[module]
+
+    if base:
+        colA, colB, colC = st.columns(3)
+        with colA:
+            st.metric("Baseline score", f"{base.get('score',69)}%")
+        with colB:
+            now_score = 69  # static in MVP
+            st.metric("Current score", f"{now_score}%", delta=f"{now_score - base.get('score',69)}%")
+        with colC:
+            base_gaps = sum(base.get("gaps", {}).values())
+            now_gaps = sum(current_failed_for(m) for m in REQUIRED_CHECKS.keys())
+            st.metric("Total gaps", f"{now_gaps}", delta=-(base_gaps - now_gaps))
+
+        st.markdown("#### Gaps by module")
+        for m,label in [
+            ("use_cases","Use Case"),("accelerator","Accelerator"),("sales_play","Sales Play"),("collateral","Collateral"),("enablement","Enablement")]:
+            b = base.get("gaps", {}).get(m, REQUIRED_CHECKS[m])
+            n = current_failed_for(m)
+            st.write(f"{label}: {n} now  ")
+            st.progress(1 - (n/ max(b,1)))
+
+# ---------- Progress summary ----------
+st.markdown("<a name='progress'></a>", unsafe_allow_html=True)
+st.markdown("## Progress")
+for key, label in [("use_cases","Use Case"),("accelerator","Accelerator"),("sales_play","Sales Play"),("collateral","Collateral"),("enablement","Enablement")]:
+    status = st.session_state.module_status.get(key, "pending")
+    time_str = st.session_state.timestamps.get(key, "—")
+    klass = "pill-passed" if status=="passed" else "pill-pending"
+    st.markdown(f"**{label}** &nbsp; <span class='metric-pill {klass}'>{'Passed' if status=='passed' else 'Pending'}</span>  ", unsafe_allow_html=True)
+    st.markdown(f"<span class='small'>Completed: {time_str}</span>", unsafe_allow_html=True)
+
+# ---------- Report download ----------
+st.markdown("### Download Readiness Report")
+
+# --- Report builder (fixed indentation) ---
+
+# Guard clause: if the user hasn't run the assessment, show info and stop this section.
+if not st.session_state.get("ran_assessment"):
+    st.info("Run the readiness check to generate your score and unlock the Grow Path modules.")
+    st.stop()
+
+# If we get here, we have data to build the report + buyer widgets.
+report_lines = [
+    "prtnrIQ Readiness Report",
+    f"Score: {score}% (Incubation Required)",
+    "",
+    "Module Status:",
+]
+
+for key, label in [
+    ("use_cases", "Use Case"),
+    ("accelerator", "Accelerator"),
+    ("sales_play", "Sales Play"),
+    ("collateral", "Collateral"),
+    ("enablement", "Enablement"),
+]:
+    status = st.session_state.module_status.get(key, "pending")
+    t = st.session_state.timestamps.get(key, "")
+    report_lines.append(f"- {label}: {status} {('(' + t + ')') if t else ''}")
+
+base = st.session_state.get("baseline", {})
+if base:
+    report_lines.append("")
+    report_lines.append(f"Baseline gaps total: {sum(base.get('gaps', {}).values())}")
+    now_gaps = sum(current_failed_for(m) for m in REQUIRED_CHECKS.keys())
+    report_lines.append(f"Current gaps total: {now_gaps}")
+
+# Ensure these exist; if you already compute them earlier, keep yours and delete this block.
+try:
+    current_score
+except NameError:
+    # naive score from gaps; replace with your real scoring if present
+    TOTAL_CHECKS = sum(REQUIRED_CHECKS.values())
+    current_gaps = sum(current_failed_for(m) for m in REQUIRED_CHECKS.keys())
+    current_score = max(0, int(round(100 * (1 - (current_gaps / max(1, TOTAL_CHECKS))))))
+
+try:
+    failed_gaps
+except NameError:
+    failed_gaps = [m for m in REQUIRED_CHECKS.keys() if current_failed_for(m) > 0]
+
+# Buyer widgets (imports should be at top of file; do NOT import here)
+render_ae_lens_switch()
+render_start_journey(current_score, failed_gaps)
+render_scoring_info()
+render_gap_micro_lessons(failed_gaps)
+
+# Final download
+report_txt = "\n".join(report_lines)
+st.download_button("Download .txt", report_txt, file_name="readiness_report.txt", key="dl_report")
